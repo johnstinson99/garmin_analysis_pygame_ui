@@ -1,0 +1,13 @@
+# Secrets and personal data - never commit
+.env
+data/
+
+# Generated output
+report.html
+garmin_*.png
+
+# Python / IDE
+.venv/
+__pycache__/
+*.pyc
+.idea/
