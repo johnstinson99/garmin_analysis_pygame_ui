@@ -43,6 +43,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import requests  # noqa: E402
 
+__version__ = "3.4"  # garmin_viewer.py checks this - keep both files from the same release
+
 HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "data"
 TOKEN_FILE = DATA_DIR / "token.json"
@@ -57,20 +59,40 @@ DEFAULT_PERSON = "me"
 PERSON = DEFAULT_PERSON
 PERSON_COLOURS = ["#2563eb", "#f97316", "#16a34a", "#db2777", "#7c3aed", "#0891b2", "#ca8a04", "#475569"]
 
-# One colour per sport, used by the comparison report and the viewer
-SPORT_COLOURS = {
-    "Run": "#2563eb", "TrailRun": "#1d4ed8", "TreadmillRun": "#60a5fa", "TrackRun": "#3b82f6",
-    "Ride": "#ea580c", "IndoorRide": "#fb923c", "GravelRide": "#c2410c", "MountainBike": "#9a3412",
-    "EBikeRide": "#fdba74", "Swim": "#0891b2", "OpenWaterSwim": "#0e7490",
-    "Walk": "#16a34a", "Hike": "#65a30d", "HIIT": "#db2777", "Cardio": "#e11d48", "Strength": "#7c3aed",
-    "Yoga": "#c084fc", "Pilates": "#a855f7", "Row": "#0d9488", "Elliptical": "#ca8a04",
-}
-FALLBACK_SPORT_COLOURS = ["#dc2626", "#ca8a04", "#4f46e5", "#059669", "#be185d", "#475569"]
+# One colour per sport, shared by the reports and the viewer. Sports are given colours in
+# order of how common they are across everyone's data, so each one is distinct and stable.
+PALETTE = ["#2563eb", "#16a34a", "#f97316", "#db2777", "#7c3aed", "#0891b2", "#ca8a04", "#dc2626",
+           "#65a30d", "#78350f", "#0f766e", "#a21caf", "#1e3a8a", "#f59e0b", "#4ade80", "#64748b",
+           "#be123c", "#38bdf8", "#a3e635", "#c084fc", "#fb7185", "#155e75", "#facc15", "#3f6212"]
+_SPORT_COLOURS: dict[str, str] | None = None
+
+
+def sport_colour(sport: str) -> str:
+    global _SPORT_COLOURS
+    if _SPORT_COLOURS is None:
+        counts: dict[str, int] = {}
+        for _, _, path in list_people():
+            try:
+                for a in json.loads(path.read_text()):
+                    s = normalise(a)["sport"]
+                    counts[s] = counts.get(s, 0) + 1
+            except (OSError, ValueError):
+                pass
+        ordered = sorted(counts, key=lambda s: (-counts[s], s))
+        _SPORT_COLOURS = {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(ordered)}
+    if sport not in _SPORT_COLOURS:  # a sport not seen in the saved data yet
+        _SPORT_COLOURS[sport] = PALETTE[len(_SPORT_COLOURS) % len(PALETTE)]
+    return _SPORT_COLOURS[sport]
+
+
+def set_sport_colour(sport: str, colour: str) -> None:
+    """Fix a colour for a sport or a user-defined category."""
+    sport_colour(sport)  # make sure the colour table exists
+    _SPORT_COLOURS[sport] = colour
 
 
 def sport_colour_map(sports) -> dict[str, str]:
-    spare = iter(FALLBACK_SPORT_COLOURS * 4)
-    return {s: SPORT_COLOURS.get(s) or ("#94a3b8" if s == "Other" else next(spare)) for s in sports}
+    return {s: sport_colour(s) for s in sports}
 
 
 def slug(name: str | None) -> str:
@@ -91,13 +113,16 @@ def display_name(name: str | None) -> str:
 
 
 def keyed_people() -> list[str]:
-    """Everyone with a key in .env: GARMIN_API_KEY (you) and GARMIN_API_KEY_<NAME> (others)."""
-    out = [DEFAULT_PERSON] if os.getenv("GARMIN_API_KEY") else []
+    """Everyone with a named key in .env (GARMIN_API_KEY_<NAME>). A plain GARMIN_API_KEY
+    is only used when there are no named keys (a single-person setup)."""
+    out = []
     for var in sorted(os.environ):
         if var.upper().startswith("GARMIN_API_KEY_") and os.environ[var].strip():
             name = slug(var[len("GARMIN_API_KEY_"):])
             if name not in out:
                 out.append(name)
+    if not out and os.getenv("GARMIN_API_KEY"):
+        out = [DEFAULT_PERSON]
     return out
 
 
@@ -118,14 +143,14 @@ def set_person(name: str | None) -> None:
 def list_people() -> list[tuple[str, str, Path]]:
     """(slug, display name, activities file) for everyone with downloaded data."""
     out = []
-    own = HERE / "data" / "activities.json"
-    if own.exists():
-        out.append((DEFAULT_PERSON, display_name(DEFAULT_PERSON), own))
     people_root = HERE / "data" / "people"
     if people_root.exists():
         for d in sorted(people_root.iterdir()):
             if (d / "activities.json").exists():
                 out.append((d.name, display_name(d.name), d / "activities.json"))
+    own = HERE / "data" / "activities.json"
+    if not out and own.exists():  # single-person setup (plain GARMIN_API_KEY)
+        out.append((DEFAULT_PERSON, display_name(DEFAULT_PERSON), own))
     return out
 
 DEFAULT_BASE_URL = "https://personal.connectapi.garmin.com"
@@ -137,27 +162,30 @@ TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 ACTIVITIES_PATH = "/activitylist-service/activities/search/activities"
 PAGE_SIZE = 100
 
+# Sports are Garmin's own categories, unchanged: the activity type ("running" -> "Running",
+# "indoor_cycling" -> "Indoor Cycling"). Custom activities are type "Other", so for those the
+# sport is the activity's name with the place removed ("Windsor and Maidenhead Wakeboarding"
+# -> "Wakeboarding", "Dance" -> "Dance").
+CUSTOM_TYPES = {"other", "uncategorized"}
+
+
+def type_label(type_key: str) -> str:
+    key = re.sub(r"_(v\d+|ws)$", "", (type_key or "other").lower())  # kayaking_v2 -> kayaking
+    if key == "hiit":
+        return "HIIT"
+    return key.replace("_", " ").title()
+
+
 # Sports where pace (min/km) is more meaningful than speed (km/h)
-PACE_SPORTS = {"Run", "TrailRun", "TreadmillRun", "TrackRun", "Walk", "Hike", "Swim", "OpenWaterSwim"}
-
+PACE_SPORTS = {type_label(t) for t in (
+    "running", "street_running", "trail_running", "treadmill_running", "track_running", "indoor_running",
+    "virtual_run", "walking", "casual_walking", "speed_walking", "hiking", "lap_swimming",
+    "open_water_swimming")}
 # Sports where Garmin's VO2 max estimate is meaningful (it is attached to every activity)
-VO2_SPORTS = {"Run", "TrailRun", "TreadmillRun", "TrackRun", "Ride", "GravelRide",
-              "MountainBike", "IndoorRide"}
-
-# Garmin activityType.typeKey -> friendly sport name (anything else is title-cased)
-SPORT_NAMES = {
-    "running": "Run", "street_running": "Run", "trail_running": "TrailRun",
-    "treadmill_running": "TreadmillRun", "track_running": "TrackRun",
-    "indoor_running": "TreadmillRun", "virtual_run": "TreadmillRun",
-    "cycling": "Ride", "road_biking": "Ride", "gravel_cycling": "GravelRide",
-    "mountain_biking": "MountainBike", "indoor_cycling": "IndoorRide",
-    "virtual_ride": "IndoorRide", "e_bike_fitness": "EBikeRide",
-    "lap_swimming": "Swim", "open_water_swimming": "OpenWaterSwim",
-    "walking": "Walk", "casual_walking": "Walk", "speed_walking": "Walk",
-    "hiking": "Hike", "strength_training": "Strength", "yoga": "Yoga",
-    "hiit": "HIIT", "indoor_cardio": "Cardio", "pilates": "Pilates",
-    "indoor_rowing": "Row", "rowing": "Row", "elliptical": "Elliptical",
-}
+VO2_SPORTS = {type_label(t) for t in (
+    "running", "street_running", "trail_running", "treadmill_running", "track_running", "indoor_running",
+    "virtual_run", "cycling", "road_biking", "gravel_cycling", "mountain_biking", "indoor_cycling",
+    "virtual_ride")}
 
 
 # --------------------------------------------------------------------------- #
@@ -275,6 +303,12 @@ def explain_error(resp: requests.Response) -> str:
 # --------------------------------------------------------------------------- #
 # Garmin Personal API client
 # --------------------------------------------------------------------------- #
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 class GarminClient:
     """Exchanges your Personal API key for a 24-hour bearer token and calls the API."""
 
@@ -347,7 +381,8 @@ class GarminClient:
         return self.token
 
     # -- requests ----------------------------------------------------------- #
-    def get(self, path: str, params: dict | None = None, _attempt: int = 0):
+    def get(self, path: str, params: dict | None = None, _attempt: int = 0, soft: bool = False):
+        """GET an endpoint. With soft=True an error raises ApiError instead of stopping the program."""
         resp = _send(self.session.get,
             base_url() + path,
             params=params,
@@ -362,19 +397,23 @@ class GarminClient:
             debug_log(resp, secret=self.token)
         if resp.status_code == 401 and _attempt == 0:
             self.token = None  # token revoked/expired early - get a fresh one once
-            return self.get(path, params, _attempt + 1)
+            return self.get(path, params, _attempt + 1, soft)
         if resp.status_code in (429, 500, 502, 503, 504) and _attempt < 5:
             wait = int(resp.headers.get("Retry-After", 0) or 0) or min(60, 5 * 2 ** _attempt)
             print(f"  Garmin returned {resp.status_code} - retrying in {wait}s...")
             time.sleep(wait)
-            return self.get(path, params, _attempt + 1)
+            return self.get(path, params, _attempt + 1, soft)
         if resp.status_code >= 400:
+            if soft:
+                raise ApiError(resp.status_code, explain_error(resp))
             sys.exit(f"Garmin API error on {path}:\n  " + explain_error(resp))
         if not resp.content:
             return None
         try:
             return resp.json()
         except ValueError:
+            if soft:
+                raise ApiError(resp.status_code, f"non-JSON response: {resp.text[:200]}")
             sys.exit(f"Garmin returned non-JSON data from {path} "
                      f"(Content-Type: {resp.headers.get('Content-Type')}): {resp.text[:300]}")
 
@@ -394,6 +433,259 @@ class GarminClient:
             yield from batch
             print(f"  fetched {start + len(batch)} activities")
             start += len(batch)
+
+
+# --------------------------------------------------------------------------- #
+# Health data: sleep, HRV, steps, resting HR, pulse ox, VO2 max, body battery, stress
+# --------------------------------------------------------------------------- #
+# Raw responses are kept per athlete in data/people/<name>/health_raw/<source>.json
+# ({"<chunk start>": <response>}), so parsing can be improved later without downloading again.
+HEALTH_SOURCES = {
+    # name: (path template, how dates are passed, days per request)
+    "daily":  ("/usersummary-service/v2/dailysummaries", "query", 28),
+    "sleep":  ("/sleep-service/sleep/dailySleepSummariesByDate", "query", 28),
+    "hrv":    ("/hrv-service/hrv/daily/{start}/{end}", "path", 28),
+    "steps":  ("/usersummary-service/stats/steps/daily/{start}/{end}", "path", 28),
+    "vo2max": ("/metrics-service/metrics/maxmet/daily/{start}/{end}", "path", 28),
+    "stress": ("/usersummary-service/stats/stress/daily/{start}/{end}", "path", 7),   # caps at ~28 days
+    "spo2":   ("/wellness-service/wellness/daily/spo2acclimation/{date}", "day", 1),  # one day per call
+}
+HEALTH_DAYS_DEFAULT = 365   # how far back the first health sync goes
+SPO2_DAYS_PER_SYNC = 60     # pulse ox is one call per day, so fetch at most this many new days per sync
+REFRESH_DAYS = 3            # always re-fetch the last few days (they're still being filled in)
+
+# metric -> candidate field names (case-insensitive, matched on the end of the nested key path)
+HEALTH_FIELDS = {
+    "steps": ["totalsteps", "movement.steps", "movement.totalsteps", "steps", "stepcount"],
+    "resting_hr": ["restingheartrate", "heartrate.restingheartrate", "heartrate.restingvalue",
+                   "restingheartratevalue", "heartrate.resting", "restinghr"],
+    "sleep_s": ["sleeptimeseconds", "totalsleepseconds", "sleepseconds", "totalsleeptimeseconds",
+                "sleepduration", "durationinseconds"],
+    "deep_s": ["deepsleepseconds", "deepsleepdurationinseconds"],
+    "light_s": ["lightsleepseconds", "lightsleepdurationinseconds"],
+    "rem_s": ["remsleepseconds", "remsleepdurationinseconds"],
+    "awake_s": ["awakesleepseconds", "awakedurationinseconds", "awaketimeseconds"],
+    "sleep_score": ["sleepscores.overall.value", "overallsleepscore.value", "sleepscore.value",
+                    "overall.value", "sleepscore", "overallsleepscore"],
+    "hrv": ["lastnightavg", "hrvsummary.lastnightavg", "lastnightaverage", "nightlyavg", "hrvvalue"],
+    "hrv_weekly": ["weeklyavg", "hrvsummary.weeklyavg", "weeklyaverage"],
+    "hrv_low": ["baseline.balancedlow", "balancedlow", "baselinelow"],
+    "hrv_high": ["baseline.balancedupper", "balancedupper", "balancedhigh", "baselineupper"],
+    "spo2": ["averagespo2", "avgspo2", "spo2.average", "averagespo2value", "spo2average", "avgsleepspo2"],
+    "spo2_low": ["lowestspo2", "minspo2", "spo2.lowest", "lowestspo2value"],
+    "vo2max": ["vo2maxprecisevalue", "vo2maxvalue", "vo2max"],
+    "body_battery_high": ["bodybattery.highest", "bodybattery.highestvalue", "bodybatteryhighestvalue",
+                          "bodybattery.max", "highestbodybattery", "bodybatterychargedvalue"],
+    "body_battery_low": ["bodybattery.lowest", "bodybattery.lowestvalue", "bodybatterylowestvalue",
+                         "bodybattery.min", "lowestbodybattery"],
+    "stress": ["stress.averagestresslevel", "averagestresslevel", "overallstresslevel", "stress.average",
+               "averagestress", "stresslevel", "values.overallstresslevel"],
+}
+# where each metric may come from (so e.g. an activity's duration is never read as sleep)
+METRIC_SOURCES = {
+    "steps": {"daily", "steps"}, "resting_hr": {"daily"},
+    "sleep_s": {"sleep"}, "deep_s": {"sleep"}, "light_s": {"sleep"}, "rem_s": {"sleep"},
+    "awake_s": {"sleep"}, "sleep_score": {"sleep"},
+    "hrv": {"hrv"}, "hrv_weekly": {"hrv"}, "hrv_low": {"hrv"}, "hrv_high": {"hrv"},
+    "spo2": {"spo2", "sleep", "daily"}, "spo2_low": {"spo2", "sleep", "daily"},
+    "vo2max": {"vo2max", "daily"},
+    "body_battery_high": {"daily"}, "body_battery_low": {"daily"},
+    "stress": {"stress", "daily"},
+}
+DATE_KEYS = ("calendardate", "summarydate", "calendarday", "date", "day")
+# Which source each metric is taken from first (later ones only fill gaps)
+SOURCE_PRIORITY = {"sleep": 0, "hrv": 0, "vo2max": 0, "spo2": 0, "steps": 1, "stress": 1, "daily": 2}
+HEALTH_LABELS = {  # metric -> (label, format)
+    "sleep_h": ("Sleep", lambda v: fmt_dur(v)), "sleep_score": ("Sleep score", lambda v: f"{v:.0f}"),
+    "hrv": ("HRV (overnight)", lambda v: f"{v:.0f} ms"), "resting_hr": ("Resting HR", lambda v: f"{v:.0f} bpm"),
+    "steps": ("Steps", lambda v: f"{v:,.0f}"), "spo2": ("Pulse ox", lambda v: f"{v:.0f}%"),
+    "vo2max": ("VO2 max", lambda v: f"{v:.1f}"), "body_battery_high": ("Body battery (high)", lambda v: f"{v:.0f}"),
+    "stress": ("Stress (avg)", lambda v: f"{v:.0f}"),
+}
+HEALTH_HIGHER_BETTER = {"sleep_h": True, "sleep_score": True, "hrv": True, "resting_hr": False,
+                        "steps": True, "spo2": True, "vo2max": True, "body_battery_high": True, "stress": False}
+
+
+def health_dir(person: str | None = None) -> Path:
+    return person_dir(person if person is not None else PERSON) / "health_raw"
+
+
+def _flatten(obj, prefix: str = "", out: dict | None = None) -> dict:
+    out = {} if out is None else out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _flatten(v, f"{prefix}.{k}".lower() if prefix else str(k).lower(), out)
+    elif not isinstance(obj, list):
+        out[prefix] = obj
+    return out
+
+
+def _records(obj, path: str = ""):
+    """Every dict in a response that carries a date (one record per day), with where it was found."""
+    if isinstance(obj, dict):
+        keys = {k.lower(): k for k in obj}
+        date_key = next((keys[k] for k in DATE_KEYS if k in keys and isinstance(obj[keys[k]], str)
+                         and re.match(r"\d{4}-\d{2}-\d{2}", obj[keys[k]])), None)
+        if date_key:
+            yield obj[date_key][:10], obj, path
+            return
+        for k, v in obj.items():
+            yield from _records(v, f"{path}.{k}".lower())
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _records(v, path)
+
+
+def _pick(flat: dict, candidates: list[str]):
+    for c in candidates:
+        for k, v in flat.items():
+            if (k == c or k.endswith("." + c)) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                return float(v)
+    return None
+
+
+def parse_health(raw: dict[str, dict]) -> pd.DataFrame:
+    """Raw responses per source -> one row per day with every metric that could be found."""
+    days: dict[str, dict] = {}
+    prio: dict[tuple, int] = {}
+    for source, chunks in raw.items():
+        rank = SOURCE_PRIORITY.get(source, 3)
+        for resp in chunks.values():
+            for day, rec, path in _records(resp):
+                flat = _flatten(rec)
+                row = days.setdefault(day, {})
+                for metric, cands in HEALTH_FIELDS.items():
+                    if source not in METRIC_SOURCES.get(metric, set()):
+                        continue
+                    v = _pick(flat, cands)
+                    if v is None:
+                        continue
+                    key = metric
+                    if metric == "vo2max" and "cycling" in path:
+                        key = "vo2max_cycling"
+                    if (day, key) not in prio or rank < prio[(day, key)]:
+                        row[key], prio[(day, key)] = v, rank
+    if not days:
+        return pd.DataFrame()
+    df = pd.DataFrame.from_dict(days, orient="index")
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    df.index.name = "date"
+    for c in ("sleep_s", "deep_s", "light_s", "rem_s", "awake_s"):
+        if c in df:
+            df[c.replace("_s", "_h")] = df[c] / 3600
+    if "sleep_h" not in df and {"deep_h", "light_h", "rem_h"} <= set(df):
+        df["sleep_h"] = df[["deep_h", "light_h", "rem_h"]].sum(axis=1, min_count=1)
+    if "sleep_h" in df:
+        df.loc[df["sleep_h"] > 20, "sleep_h"] = np.nan  # a broken record, not a real night
+    return df.reset_index()
+
+
+def load_health_raw(person: str | None = None) -> dict:
+    d = health_dir(person)
+    raw = {}
+    if d.exists():
+        for f in d.glob("*.json"):
+            try:
+                raw[f.stem] = json.loads(f.read_text())
+            except (OSError, ValueError):
+                pass
+    return raw
+
+
+def load_health(person: str | None = None) -> pd.DataFrame:
+    return parse_health(load_health_raw(person))
+
+
+def load_health_people(displays: list[str]) -> pd.DataFrame:
+    """Health tables for several athletes (by display name), with a 'person' column."""
+    frames = []
+    for s, disp, _ in list_people():
+        if disp in displays:
+            h = load_health(s)
+            if not h.empty:
+                frames.append(h.assign(person=disp))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+_CHUNK_ANCHOR = pd.Timestamp("2000-01-03")  # chunks line up on fixed dates, so they're the same every day
+
+
+def _chunks(start: pd.Timestamp, end: pd.Timestamp, days: int):
+    cur = _CHUNK_ANCHOR + pd.Timedelta(days=((start - _CHUNK_ANCHOR).days // days) * days)
+    while cur <= end:
+        stop = min(cur + pd.Timedelta(days=days - 1), end)
+        yield cur, stop
+        cur = stop + pd.Timedelta(days=1)
+
+
+def sync_health(client: "GarminClient", days: int = HEALTH_DAYS_DEFAULT, full: bool = False,
+                probe: bool = False) -> None:
+    """Download health data for the current person, in safe chunks, keeping the raw responses."""
+    d = health_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    today = pd.Timestamp.now().normalize()
+    first = today - pd.Timedelta(days=days - 1)
+    print(f"Health data ({days} days)...")
+    for source, (template, style, size) in HEALTH_SOURCES.items():
+        f = d / f"{source}.json"
+        store = {} if full or not f.exists() else json.loads(f.read_text())
+        have = set(store)
+        if style == "day":  # pulse ox: one call per day, newest first, capped per sync
+            want = [day for day in pd.date_range(first, today)[::-1]
+                    if f"{day:%Y-%m-%d}" not in have or day > today - pd.Timedelta(days=REFRESH_DAYS)]
+            jobs = [(day, day) for day in want[: (1 if probe else SPO2_DAYS_PER_SYNC)]]
+        else:
+            jobs = [(a, b) for a, b in _chunks(first, today, size)
+                    if f"{a:%Y-%m-%d}" not in have or b > today - pd.Timedelta(days=REFRESH_DAYS)]
+            if probe:
+                jobs = jobs[-1:]
+        fetched, error = 0, None
+        for a, b in jobs:
+            if style == "query":
+                path, params = template, {"startDate": f"{a:%Y-%m-%d}", "endDate": f"{b:%Y-%m-%d}"}
+            elif style == "path":
+                path, params = template.format(start=f"{a:%Y-%m-%d}", end=f"{b:%Y-%m-%d}"), None
+            else:
+                path, params = template.format(date=f"{a:%Y-%m-%d}"), None
+            try:
+                resp = client.get(path, params, soft=True)
+            except ApiError as e:
+                error = e
+                if e.status in (400, 404) and style != "day":
+                    continue  # e.g. a range Garmin won't serve - skip that chunk
+                break         # not allowed / not available for this account: stop this source
+            store[f"{a:%Y-%m-%d}"] = resp
+            fetched += 1
+            if probe:
+                recs = list(_records(resp))
+                print(f"\n  [{source}] {path}")
+                if not recs:
+                    print(f"    no dated records - raw start: {json.dumps(resp)[:600]}")
+                for day, rec, where in recs[:1]:
+                    print(f"    first record ({day}, found at '{where or '.'}'):")
+                    for k, v in list(_flatten(rec).items())[:60]:
+                        print(f"      {k} = {v!r}"[:140])
+            time.sleep(0.3)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(store))
+        tmp.replace(f)
+        note = f"  (stopped: HTTP {error.status})" if error and not fetched else ""
+        print(f"  {source:<7} {fetched:>3} request(s){note}")
+    h = load_health()
+    if h.empty:
+        print("  No daily health values could be read. Run `python garmin_analyser.py health --probe` "
+              "and share the output so the field names can be matched.")
+    else:
+        found = [HEALTH_LABELS[m][0] for m in HEALTH_LABELS if m in h and h[m].notna().any()]
+        print(f"  {len(h)} days · found: {', '.join(found) or 'none'}")
+
+
+def cmd_health(args) -> None:
+    client = GarminClient(os.getenv(api_key_var()))
+    if PERSON != DEFAULT_PERSON:
+        print(f"Person: {display_name(PERSON)}")
+    sync_health(client, days=args.days, full=args.full, probe=args.probe)
 
 
 # --------------------------------------------------------------------------- #
@@ -445,7 +737,11 @@ def cmd_sync(args) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     acts = sorted(by_id.values(), key=lambda a: normalise(a)["start_date_local"])
     CACHE_FILE.write_text(json.dumps(acts))
+    global _SPORT_COLOURS
+    _SPORT_COLOURS = None  # new sports may have arrived
     print(f"Done: {new} new, {len(acts)} activities cached in {CACHE_FILE.relative_to(HERE)}")
+    if not getattr(args, "no_health", False):
+        sync_health(client, days=getattr(args, "health_days", HEALTH_DAYS_DEFAULT), full=args.full)
 
 
 # --------------------------------------------------------------------------- #
@@ -459,14 +755,26 @@ def _first(a: dict, *keys):
     return None
 
 
+def custom_activity_name(a: dict) -> str:
+    """The custom activity's own name: Garmin prefixes it with the place (locationName)."""
+    name = re.sub(r"\s+", " ", (a.get("activityName") or "").strip())
+    place = (a.get("locationName") or "").strip()
+    if place and name.lower().startswith(place.lower() + " "):
+        name = name[len(place):].strip(" -–")
+    return name or "Other"
+
+
 def normalise(a: dict) -> dict:
     """Map a Garmin activity summary onto the field names the analysis uses."""
     atype = a.get("activityType") or {}
     type_key = atype.get("typeKey") if isinstance(atype, dict) else str(atype)
     type_key = (type_key or "other").lower()
-    sport = SPORT_NAMES.get(type_key, type_key.replace("_", " ").title().replace(" ", ""))
+    sport = custom_activity_name(a) if type_key in CUSTOM_TYPES else type_label(type_key)
     distance = _first(a, "distance") or 0.0                       # metres
-    moving = _first(a, "movingDuration", "duration", "elapsedDuration") or 0.0  # seconds
+    # Activity time. Non-GPS activities (dance, gym...) report movingDuration = 0, so use the
+    # recorded duration; fall back to moving / elapsed time if it's missing.
+    moving = next((float(a[k]) for k in ("duration", "movingDuration", "elapsedDuration")
+                   if a.get(k)), 0.0)  # seconds
     speed = _first(a, "averageSpeed")                              # m/s
     if not speed and distance and moving:
         speed = distance / moving
@@ -486,7 +794,24 @@ def normalise(a: dict) -> dict:
         "aerobic_te": _first(a, "aerobicTrainingEffect"),
         "vo2max": _first(a, "vO2MaxValue", "vo2MaxValue"),
         "calories": _first(a, "calories"),
+        # seconds spent in each heart-rate zone (Garmin's zones 1-5)
+        **{f"hr_z{i}": a.get(f"hrTimeInZone_{i}") for i in range(1, 6)},
     }
+
+
+# Garmin's five heart-rate zones (time in each comes with every activity recorded with HR)
+ZONE_COLS = [f"hr_z{i}" for i in range(1, 6)]
+ZONE_HOURS = [f"z{i}_h" for i in range(1, 6)]
+ZONE_NAMES = ["Z1 Warm up", "Z2 Easy", "Z3 Aerobic", "Z4 Threshold", "Z5 Maximum"]
+ZONE_COLOURS = ["#94a3b8", "#3b82f6", "#22c55e", "#f97316", "#dc2626"]
+
+
+def zone_split(row) -> str:
+    """'Z1 5m · Z2 20m · Z3 12m · Z4 0m · Z5 0m' for one activity (or '' without HR zones)."""
+    vals = [row.get(c) for c in ZONE_HOURS]
+    if all(v is None or not np.isfinite(v) or v == 0 for v in vals):
+        return ""
+    return " · ".join(f"Z{i} {fmt_dur(v or 0)}" for i, v in enumerate(vals, 1))
 
 
 def to_frame(acts: list[dict]) -> pd.DataFrame:
@@ -494,7 +819,8 @@ def to_frame(acts: list[dict]) -> pd.DataFrame:
         sys.exit("No activities cached. Run `python garmin_analyser.py sync` first.")
     df = pd.DataFrame([normalise(a) for a in acts])
     num = ["distance", "moving_time", "average_speed", "total_elevation_gain", "average_heartrate",
-           "max_heartrate", "weighted_average_watts", "training_load", "aerobic_te", "vo2max"]
+           "max_heartrate", "weighted_average_watts", "training_load", "aerobic_te", "vo2max",
+           *ZONE_COLS]
     df[num] = df[num].apply(pd.to_numeric, errors="coerce")
     df["total_elevation_gain"] = df["total_elevation_gain"].fillna(0)
     df["date"] = pd.to_datetime(df["start_date_local"], errors="coerce")
@@ -508,6 +834,8 @@ def to_frame(acts: list[dict]) -> pd.DataFrame:
     df["m_per_beat"] = (df["average_speed"] * 60 / df["average_heartrate"]).where(df["average_speed"] > 0)
     # Training load: Garmin's own activity training load if present, else time-based estimate
     df["load"] = df["training_load"].fillna(df["hours"] * 50)
+    for i, c in enumerate(ZONE_COLS, 1):  # hours in each HR zone
+        df[f"z{i}_h"] = df[c] / 3600
     return df.sort_values("date").reset_index(drop=True)
 
 def fmt_pace(p: float) -> str:
@@ -552,6 +880,7 @@ def latest_vs_history(sd: pd.DataFrame, is_pace: bool, sport: str = "") -> dict:
         ("Pace" if is_pace else "Avg speed", "pace" if is_pace else "kmh",
          not is_pace, fmt_pace if is_pace else (lambda v: f"{v:.1f} km/h")),
         ("Avg heart rate", "average_heartrate", None, lambda v: f"{v:.0f} bpm"),
+        ("Max heart rate", "max_heartrate", None, lambda v: f"{v:.0f} bpm"),
         ("Efficiency", "m_per_beat", True, lambda v: f"{v:.2f} m/beat"),
         ("Elevation", "total_elevation_gain", True, lambda v: f"{v:.0f} m"),
         ("Avg power", "weighted_average_watts", True, lambda v: f"{v:.0f} W"),
@@ -592,6 +921,7 @@ def period_summary(sd: pd.DataFrame, start, end, is_pace: bool) -> dict:
             "Sessions": len(p),
             "Time": fmt_dur(tot_h) if tot_h else "–",
             "Avg HR": f"{p['average_heartrate'].mean():.0f} bpm" if p["average_heartrate"].notna().any() else "–",
+            "Max HR": f"{p['max_heartrate'].max():.0f} bpm" if p["max_heartrate"].notna().any() else "–",
             "Training load": f"{p['training_load'].sum():.0f}" if p["training_load"].notna().any() else "–",
             "_vol": tot_h,
         }
@@ -605,6 +935,7 @@ def period_summary(sd: pd.DataFrame, start, end, is_pace: bool) -> dict:
         "Avg pace" if is_pace else "Avg speed":
             fmt_pace(60 / speed) if is_pace and speed else (f"{speed:.1f} km/h" if speed == speed else "–"),
         "Avg HR": f"{p['average_heartrate'].mean():.0f} bpm" if p["average_heartrate"].notna().any() else "–",
+        "Max HR": f"{p['max_heartrate'].max():.0f} bpm" if p["max_heartrate"].notna().any() else "–",
         "Efficiency": f"{p['m_per_beat'].mean():.2f} m/beat" if p["m_per_beat"].notna().any() else "–",
         "_vol": tot_km,
     }
@@ -683,7 +1014,100 @@ LEG = dict(frameon=False, fontsize=9, loc="lower left", bbox_to_anchor=(0, 1.0),
            borderaxespad=0.2, handlelength=1.6)
 
 
-def _style(ax, title):
+# --------------------------------------------------------------------------- #
+# Injuries (added in the viewer, saved in injuries.json, shaded on every chart)
+# --------------------------------------------------------------------------- #
+INJURIES_FILE = HERE / "injuries.json"
+
+
+def load_injuries() -> dict:
+    """{"show": bool, "injuries": [{"id", "person", "title", "start", "end", "description"}]}"""
+    try:
+        data = json.loads(INJURIES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"show": True, "injuries": []}
+    except (OSError, ValueError) as e:
+        print(f"Warning: couldn't read {INJURIES_FILE.name} ({e}) - no injuries shown.")
+        return {"show": True, "injuries": []}
+    items = []
+    for i, x in enumerate(data.get("injuries") or []):
+        try:
+            pd.Timestamp(x["start"])
+            items.append({"id": x.get("id") or f"inj{i + 1}", "person": str(x.get("person", "")),
+                          "title": str(x.get("title") or "Injury"), "start": str(x["start"])[:10],
+                          "end": (str(x["end"])[:10] if x.get("end") else None),
+                          "description": str(x.get("description") or "")})
+        except (KeyError, ValueError, TypeError):
+            continue
+    return {"show": bool(data.get("show", True)), "injuries": items}
+
+
+def save_injuries(data: dict) -> None:
+    tmp = INJURIES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(INJURIES_FILE)
+
+
+def injury_span(inj: dict) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Start and (exclusive) end; an ongoing injury runs to today."""
+    start = pd.Timestamp(inj["start"])
+    end = pd.Timestamp(inj["end"]) if inj.get("end") else pd.Timestamp.now().normalize()
+    return start, end + pd.Timedelta(days=1)
+
+
+def injury_dates_text(inj: dict) -> str:
+    s, e = injury_span(inj)
+    days = (e - s).days
+    end = "ongoing" if not inj.get("end") else f"{pd.Timestamp(inj['end']):%d %b %Y}"
+    return f"{s:%d %b %Y} - {end}  ({days} day{'s' if days != 1 else ''})"
+
+
+def injuries_for(people) -> list[dict]:
+    data = load_injuries()
+    if not data["show"]:
+        return []
+    names = {people} if isinstance(people, str) else set(people)
+    return [i for i in data["injuries"] if i["person"] in names]
+
+
+REPORT_INJURIES: list[dict] = []  # injuries shaded on the charts of the report being built
+
+
+def shade_injuries(ax, injuries: list[dict] | None = None, with_person: bool = False) -> None:
+    """Red band + label for each injury on a date axis (keeps the axis range unchanged)."""
+    injuries = REPORT_INJURIES if injuries is None else injuries
+    if not injuries:
+        return
+    lo, hi = ax.get_xlim()
+    per_char = (hi - lo) / 150  # rough width of one label character, in axis units
+    row_ends: list[float] = []  # where the last label on each row finishes (to avoid overlaps)
+    for inj in sorted(injuries, key=lambda i: i["start"]):
+        s, e = injury_span(inj)
+        a, b = mdates.date2num(s), mdates.date2num(e)
+        if b < lo or a > hi:  # not in this chart's date range
+            continue
+        ax.axvspan(max(a, lo), min(b, hi), color="#dc2626", alpha=0.10, lw=0, zorder=0)
+        if a >= lo:
+            ax.axvline(a, color="#dc2626", lw=0.8, alpha=0.6, zorder=0)
+        label = " " + (f"{inj['person']}: {inj['title']}" if with_person else inj["title"]) + " "
+        width = len(label) * per_char
+        x, ha = max(a, lo), "left"
+        if x + width > hi:  # near the right edge: end the label at the edge instead
+            x, ha = hi, "right"
+        start, end = (x, x + width) if ha == "left" else (x - width, x)
+        row = next((k for k, last in enumerate(row_ends) if last < start), len(row_ends))
+        if row == len(row_ends):
+            row_ends.append(end)
+        else:
+            row_ends[row] = end
+        ax.text(x, 0.98 - 0.08 * row, label, transform=ax.get_xaxis_transform(), va="top", ha=ha,
+                fontsize=8, color="#b91c1c", clip_on=True, zorder=6)
+    ax.set_xlim(lo, hi)
+
+
+def _style(ax, title, dates: bool = True):
+    if dates:
+        shade_injuries(ax, with_person=len({i["person"] for i in REPORT_INJURIES}) > 1)
     ax.set_title(title, loc="left", fontsize=12, color=INK, fontweight="bold", pad=24)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -771,7 +1195,7 @@ def chart_yearly(sd: pd.DataFrame, col: str = "km", unit: str = "km", what: str 
     ax.set_xticks(x, [str(i) for i in y.index])
     ax.set_ylabel(unit, color=MUTED)
     ax.legend(**LEG)
-    _style(ax, f"{what} by year")
+    _style(ax, f"{what} by year", dates=False)
     return _png(fig)
 
 
@@ -806,7 +1230,137 @@ def _delta_cell(row) -> str:
     return f'<td class="{cls} num">{d:+.1f}%</td>'
 
 
+def _health_window(h: pd.DataFrame, days: int, end_offset: int = 0) -> pd.DataFrame:
+    end = pd.Timestamp.now().normalize() - pd.Timedelta(days=end_offset)
+    return h[(h["date"] > end - pd.Timedelta(days=days)) & (h["date"] <= end)]
+
+
+def chart_health_series(h: pd.DataFrame, col: str, title: str, ylabel: str, colour: str, days: int = 180,
+                        band: tuple[str, str] | None = None, people: list[str] | None = None,
+                        colours: dict | None = None) -> str | None:
+    """Daily values (dots) and 7-day average (line); one line per person when comparing."""
+    d = _health_window(h, days)
+    if col not in d or d[col].notna().sum() < 3:
+        return None
+    fig, ax = plt.subplots(figsize=(10, 3.2))
+    groups = [(p, d[d["person"] == p], colours[p]) for p in people] if people else [(None, d, colour)]
+    for p, g, c in groups:
+        g = g.dropna(subset=[col]).sort_values("date")
+        if g.empty:
+            continue
+        if band and not people and {band[0], band[1]} <= set(g) and g[band[0]].notna().any():
+            b = g.dropna(subset=list(band))
+            ax.fill_between(b["date"], b[band[0]], b[band[1]], color=c, alpha=0.10, lw=0, label="baseline range")
+        if not people:
+            ax.scatter(g["date"], g[col], s=8, color=c, alpha=0.35, label="each day")
+        avg = g.set_index("date")[col].rolling("7D", min_periods=3).mean()
+        ax.plot(avg.index, avg.values, color=c, lw=2.2, label=f"{p} (7-day avg)" if p else "7-day average")
+    ax.set_ylabel(ylabel, color=MUTED)
+    ax.legend(**LEG)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %y"))
+    _style(ax, f"{title} - last {days} days")
+    return _png(fig)
+
+
+def chart_sleep(h: pd.DataFrame, days: int = 90) -> str | None:
+    d = _health_window(h, days).dropna(subset=["sleep_h"]) if "sleep_h" in h else pd.DataFrame()
+    if len(d) < 3:
+        return None
+    fig, ax = plt.subplots(figsize=(10, 3.4))
+    bottom = np.zeros(len(d))
+    for col, name, colour in (("deep_h", "Deep", "#1e3a8a"), ("light_h", "Light", "#60a5fa"),
+                              ("rem_h", "REM", "#a855f7"), ("awake_h", "Awake", "#f59e0b")):
+        if col in d and d[col].notna().any():
+            v = d[col].fillna(0).to_numpy()
+            ax.bar(d["date"], v, 0.8, bottom=bottom, color=colour, label=name, linewidth=0)
+            bottom += v
+    if not bottom.any():
+        ax.bar(d["date"], d["sleep_h"], 0.8, color="#60a5fa", label="Sleep")
+    avg = d.set_index("date")["sleep_h"].rolling("7D", min_periods=3).mean()
+    ax.plot(avg.index, avg.values, color=INK, lw=1.6, label="7-day average")
+    ax.set_ylabel("hours", color=MUTED)
+    ax.legend(**{**LEG, "ncol": 5})
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+    _style(ax, f"Sleep by stage - last {days} nights")
+    return _png(fig)
+
+
+def health_html(h: pd.DataFrame) -> str:
+    """Health section of a personal report: recent averages vs the 90 days before, and charts."""
+    if h is None or h.empty:
+        return ""
+    w7, w30, base = _health_window(h, 7), _health_window(h, 30), _health_window(h, 90, end_offset=30)
+    rows = []
+    for col, (label, fmt) in HEALTH_LABELS.items():
+        if col not in h or h[col].notna().sum() == 0:
+            continue
+        a7, a30, b = w7[col].mean(), w30[col].mean(), base[col].mean()
+        cell = lambda v: fmt(v) if np.isfinite(v) else "–"  # noqa: E731
+        change = ""
+        if np.isfinite(a30) and np.isfinite(b) and b:
+            pct = (a30 - b) / b * 100
+            better = (pct > 0) == HEALTH_HIGHER_BETTER[col]
+            cls = "neu" if abs(pct) < 1 else ("up" if better else "down")
+            change = f"<td class='{cls} num'>{pct:+.1f}%</td>"
+        rows.append(f"<tr><td>{label}</td><td class='num'><b>{cell(a7)}</b></td><td class='num'>{cell(a30)}</td>"
+                    f"<td class='num'>{cell(b)}</td>{change or '<td class=neu>–</td>'}</tr>")
+    out = ["<h2>Health</h2>", "<table><tr><th>Daily average</th><th>Last 7 days</th><th>Last 30 days</th>"
+           "<th>90 days before that</th><th>30 days vs before</th></tr>", *rows, "</table>",
+           "<p class='note'>Green/red = better/worse than the 90 days before. From Garmin's daily health data "
+           "(sleep, HRV, steps, resting HR, pulse ox, VO2 max, body battery, stress).</p>"]
+    for img in (chart_sleep(h),
+                chart_health_series(h, "hrv", "HRV (overnight average)", "ms", "#7c3aed",
+                                    band=("hrv_low", "hrv_high")),
+                chart_health_series(h, "resting_hr", "Resting heart rate", "bpm", "#dc2626"),
+                chart_health_series(h, "steps", "Steps", "steps", "#16a34a"),
+                chart_health_series(h, "spo2", "Pulse ox (overnight SpO2)", "%", "#0891b2"),
+                chart_health_series(h, "vo2max", "VO2 max", "ml/kg/min", "#2563eb", days=365)):
+        if img:
+            out.append(f"<img src='data:image/png;base64,{img}'>")
+    return "\n".join(out)
+
+
+def health_compare_html(h: pd.DataFrame, people: list[str], colours: dict) -> str:
+    if h is None or h.empty:
+        return ""
+    esc = htmlmod.escape
+    w30 = _health_window(h, 30)
+    out = ["<h2>Health - last 30 days</h2><table><tr><th>Daily average</th>" + "".join(
+        f"<th><span class='dot' style='background:{colours[p]}'></span>{esc(p)}</th>" for p in people) + "</tr>"]
+    for col, (label, fmt) in HEALTH_LABELS.items():
+        if col not in h or h[col].notna().sum() == 0:
+            continue
+        vals = [w30.loc[w30["person"] == p, col].mean() for p in people]
+        finite = [(v, i) for i, v in enumerate(vals) if np.isfinite(v)]
+        best = (max(finite) if HEALTH_HIGHER_BETTER[col] else min(finite))[1] if len(finite) >= 2 else None
+        out.append(f"<tr><td>{label}</td>" + "".join(
+            f"<td class='num{' best' if i == best else ''}'>{fmt(v) if np.isfinite(v) else '–'}</td>"
+            for i, v in enumerate(vals)) + "</tr>")
+    out.append("</table><p class='note'>Green = best in the group. HRV and resting HR are personal - "
+               "compare each person's trend more than the absolute numbers.</p>")
+    for col, title, unit in (("sleep_h", "Sleep", "hours"), ("hrv", "HRV (overnight average)", "ms"),
+                             ("resting_hr", "Resting heart rate", "bpm"), ("steps", "Steps", "steps")):
+        img = chart_health_series(h, col, title, unit, "#000", people=people, colours=colours)
+        if img:
+            out.append(f"<img src='data:image/png;base64,{img}'>")
+    return "\n".join(out)
+
+
+def injuries_html(injuries: list[dict], with_person: bool = False) -> str:
+    if not injuries:
+        return ""
+    esc = htmlmod.escape
+    rows = "".join(
+        f"<tr><td>{esc(i['person']) + ': ' if with_person else ''}<b>{esc(i['title'])}</b></td>"
+        f"<td class='num'>{injury_dates_text(i)}</td><td>{esc(i['description'])}</td></tr>"
+        for i in sorted(injuries, key=lambda i: i["start"], reverse=True))
+    return ("<h2>Injuries</h2><table><tr><th>Injury</th><th>When</th><th>Notes</th></tr>" + rows +
+            "</table><p class='note'>Injury periods are shaded red on the charts.</p>")
+
+
 def build_report(df: pd.DataFrame, args) -> str:
+    global REPORT_INJURIES
+    REPORT_INJURIES = injuries_for(display_name(PERSON))
     now = df["date"].max()
     sports = df["sport"].value_counts()
     if args.sport:
@@ -854,6 +1408,9 @@ def build_report(df: pd.DataFrame, args) -> str:
                         f"<td class='num'>{r['median_all']}</td><td class='num'>{pct}</td></tr>")
         html.append("</table><p class='note'>Green/red = better/worse than your 90-day median. "
                     "Percentile = share of past activities this one beats.</p>")
+        split = zone_split(a)
+        if split:
+            html.append(f"<p><b>Heart-rate zones, latest activity:</b> {split}</p>")
 
         # Recent form
         fc = form_comparison(sd, now, is_pace)
@@ -876,7 +1433,9 @@ def build_report(df: pd.DataFrame, args) -> str:
         # Charts
         if not dist:
             for img in (chart_weekly(sd, args.weeks, "hours", "hours", "training time"),
+                        chart_zones(sd, args.weeks),
                         chart_trend(sd, "average_heartrate", "Average heart rate", "bpm"),
+                        chart_trend(sd, "max_heartrate", "Max heart rate", "bpm"),
                         chart_trend(sd, "training_load", "Training load per session", "load")
                         if sd["training_load"].notna().sum() >= 5 else None,
                         chart_yearly(sd, "hours", "hours", "Training time")):
@@ -900,12 +1459,17 @@ def build_report(df: pd.DataFrame, args) -> str:
             continue
 
         html.append(f"<img src='data:image/png;base64,{chart_weekly(sd, args.weeks)}'>")
+        zones = chart_zones(sd, args.weeks)
+        if zones:
+            html.append(f"<img src='data:image/png;base64,{zones}'>")
         speed_chart = (chart_trend(sd, "pace", "Pace trend (faster = higher)", "min/km",
                                    invert=True, pace_axis=True) if is_pace
                        else chart_trend(sd, "kmh", "Speed trend", "km/h"))
         for img in (speed_chart,
                     chart_trend(sd, "m_per_beat", "Aerobic efficiency - metres per heartbeat (higher is better)",
                                 "m/beat"),
+                    chart_trend(sd, "average_heartrate", "Average heart rate", "bpm"),
+                    chart_trend(sd, "max_heartrate", "Max heart rate", "bpm"),
                     chart_trend(sd, "weighted_average_watts", "Normalised power", "W")
                     if sd["weighted_average_watts"].notna().sum() >= 5 else None,
                     chart_trend(sd, "vo2max", "VO2 max estimate", "ml/kg/min")
@@ -938,6 +1502,8 @@ def build_report(df: pd.DataFrame, args) -> str:
                         f"<td class='num'>{hr}</td></tr>")
         html.append("</table>")
 
+    html.append(health_html(load_health()))
+    html.append(injuries_html(REPORT_INJURIES))
     html.append("<p class='note'>Efficiency = average speed ÷ average heart rate (metres per heartbeat). "
                 "Training load uses Garmin's activity training load where available, otherwise moving time. "
                 "Data from the Garmin Connect Personal API.</p></body></html>")
@@ -1001,18 +1567,26 @@ def for_everyone(fn, args, people: list[str]) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Comparing people
 # --------------------------------------------------------------------------- #
-def load_people(names: list[str] | None) -> tuple[pd.DataFrame, list[str]]:
+def load_people(names: list[str] | None, min_people: int = 2) -> tuple[pd.DataFrame, list[str]]:
     """All chosen people's activities in one frame, with a 'person' column."""
     people = list_people()
     if names:
+        have = {s for s, _, _ in people}
         own = {DEFAULT_PERSON, slug(os.getenv("GARMIN_NAME", DEFAULT_PERSON))}
-        wanted = {DEFAULT_PERSON if slug(n) in own else slug(n) for n in names}
+        # "me" / GARMIN_NAME only mean the single-person data when that's what exists
+        wanted = {DEFAULT_PERSON if slug(n) in own and slug(n) not in have and DEFAULT_PERSON in have
+                  else slug(n) for n in names}
+        # also accept display names ("Matthew M" -> the person shown as that)
+        by_display = {slug(d): s for s, d, _ in people}
+        wanted = {w if w in have else by_display.get(w, w) for w in wanted}
         missing = wanted - {s for s, _, _ in people}
         if missing:
             have = ", ".join(d for _, d, _ in people) or "nobody yet"
             sys.exit(f"No data for: {', '.join(sorted(missing))}. People with data: {have}")
         people = [p for p in people if p[0] in wanted]
-    if len(people) < 2:
+    if len(people) < min_people:
+        if not people:
+            sys.exit("No activities downloaded yet. Run `python garmin_analyser.py sync` first.")
         sys.exit("Comparing needs at least two people with data.\n"
                  "Add someone with:  python garmin_analyser.py sync --person alice\n"
                  "(their key goes in .env as GARMIN_API_KEY_ALICE=...), or copy their\n"
@@ -1027,7 +1601,28 @@ def load_people(names: list[str] | None) -> tuple[pd.DataFrame, list[str]]:
         frames.append(f)
         order.append(disp)
     df = pd.concat(frames, ignore_index=True).sort_values("date").reset_index(drop=True)
+    warn_duplicate_accounts(df)
     return df, order
+
+
+def warn_duplicate_accounts(df: pd.DataFrame) -> None:
+    """Two 'people' with the same activities are almost certainly the same Garmin account."""
+    ids = {p: set(g["id"].dropna()) for p, g in df.groupby("person")}
+    names = list(ids)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            shared = len(ids[a] & ids[b])
+            if shared and shared >= 0.5 * min(len(ids[a]), len(ids[b])):
+                print(f"Warning: {a} and {b} share {shared} identical activities - they look like the same "
+                      f"Garmin account.\n  Check their keys in .env ({api_key_var(slug_for(a))} and "
+                      f"{api_key_var(slug_for(b))}) - each key belongs to the account that created it.")
+
+
+def slug_for(display: str) -> str:
+    for s, d, _ in list_people():
+        if d == display:
+            return s
+    return slug(display)
 
 
 def person_colours(people: list[str]) -> dict[str, str]:
@@ -1076,6 +1671,17 @@ def compare_rows(sd: pd.DataFrame, people: list[str], sport: str, now: pd.Timest
             lambda d: fmt_speed(speed(last(d, d90))))
     add("Avg heart rate - last 90 days", None,
         lambda d: (last(d, d90)["average_heartrate"].mean(), f"{last(d, d90)['average_heartrate'].mean():.0f} bpm"))
+    add("Max heart rate - last 90 days", None,
+        lambda d: (last(d, d90)["max_heartrate"].max(), f"{last(d, d90)['max_heartrate'].max():.0f} bpm"))
+
+    def zone_share(i):
+        def fn(d):
+            z = last(d, d90)[ZONE_HOURS].sum()
+            tot = z.sum()
+            return (z.iloc[i] / tot * 100, f"{z.iloc[i] / tot * 100:.0f}%  ({fmt_dur(z.iloc[i])})") if tot else (np.nan, "–")
+        return fn
+    for i, zn in enumerate(ZONE_NAMES):
+        add(f"Time in {zn} - last 90 days", None, zone_share(i))
     if dist:
         add("Efficiency - last 90 days", True,
             lambda d: (last(d, d90)["m_per_beat"].median(), f"{last(d, d90)['m_per_beat'].median():.2f} m/beat"))
@@ -1113,15 +1719,74 @@ def fmt_hours_long(h: float) -> str:
     return f"{h:,.0f} h" if h >= 100 else fmt_dur(h)
 
 
+def _zone_weeks(d: pd.DataFrame, span) -> pd.DataFrame:
+    w = d.set_index("date")[ZONE_HOURS].resample("W-MON", label="left", closed="left").sum() if len(d) else None
+    return (w if w is not None else pd.DataFrame(columns=ZONE_HOURS)).reindex(span).fillna(0)
+
+
+def _zone_axes(ax, span, w):
+    bottom = np.zeros(len(span))
+    for c, name, col in zip(ZONE_HOURS, ZONE_NAMES, ZONE_COLOURS):
+        ax.bar(span + pd.Timedelta(days=3.5), w[c].values, 5.5, bottom=bottom, color=col, label=name, linewidth=0)
+        bottom += w[c].values
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(GRID)
+    ax.tick_params(colors=MUTED, labelsize=9)
+    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.set_ylabel("h", color=MUTED)
+    return bottom
+
+
+def chart_zones(sd: pd.DataFrame, weeks: int) -> str | None:
+    """Weekly time in each heart-rate zone."""
+    if sd[ZONE_HOURS].sum().sum() <= 0:
+        return None
+    end = sd["date"].max().normalize()
+    span = pd.date_range(end - pd.Timedelta(weeks=weeks), end, freq="W-MON")
+    fig, ax = plt.subplots(figsize=(10, 3.4))
+    _zone_axes(ax, span, _zone_weeks(sd, span))
+    ax.legend(**{**LEG, "ncol": 5})
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %y"))
+    tot = sd[sd["date"] >= end - pd.Timedelta(weeks=weeks)][ZONE_HOURS].sum()
+    share = " · ".join(f"Z{i} {v / tot.sum() * 100:.0f}%" for i, v in enumerate(tot, 1)) if tot.sum() else ""
+    _style(ax, f"Weekly time in heart-rate zones - last {weeks} weeks  ({share})")
+    return _png(fig)
+
+
+def chart_zone_panels(sd, people, weeks) -> str | None:
+    """One panel per person (same axes), weekly time in each heart-rate zone."""
+    if sd[ZONE_HOURS].sum().sum() <= 0:
+        return None
+    end = sd["date"].max().normalize()
+    span = pd.date_range(end - pd.Timedelta(weeks=weeks), end, freq="W-MON")
+    n = len(people)
+    fig, axes = plt.subplots(n, 1, figsize=(10, 1.9 * n + 0.9), sharex=True, sharey=True, squeeze=False)
+    for ax, p in zip(axes[:, 0], people):
+        d = sd[(sd["person"] == p) & (sd["date"] >= span[0])]
+        _zone_axes(ax, span, _zone_weeks(sd[sd["person"] == p], span))
+        shade_injuries(ax, [i for i in REPORT_INJURIES if i["person"] == p])
+        tot = d[ZONE_HOURS].sum()
+        share = (" · ".join(f"Z{i} {v / tot.sum() * 100:.0f}%" for i, v in enumerate(tot, 1)) if tot.sum()
+                 else "no HR data" if len(d) else "no activities in this period")
+        ax.text(0.005, 0.97, f"{p}  ·  {share}", transform=ax.transAxes, va="top", fontsize=10,
+                fontweight="bold", color=INK, bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=2),
+                zorder=5)
+    axes[-1, 0].xaxis.set_major_formatter(mdates.DateFormatter("%b %y"))
+    axes[0, 0].legend(frameon=False, fontsize=9, loc="lower left", bbox_to_anchor=(0, 1.0), ncol=5)
+    axes[0, 0].set_title(f"Weekly time in heart-rate zones - last {weeks} weeks (same scale for everyone)",
+                         loc="left", fontsize=12, color=INK, fontweight="bold", pad=24)
+    fig.tight_layout()
+    return _png(fig)
+
+
 def chart_people_weekly_panels(sd, people, col, unit, what, weeks) -> str:
     """One panel per person (same axes), weekly bars stacked and coloured by sport."""
     end = sd["date"].max().normalize()
     span = pd.date_range(end - pd.Timedelta(weeks=weeks), end, freq="W-MON")
-    sports = list(sd["sport"].value_counts().index)
-    if len(sports) > 8:  # keep the legend readable
-        keep = sports[:7]
-        sd = sd.assign(sport=sd["sport"].where(sd["sport"].isin(keep), "Other"))
-        sports = keep + ["Other"]
+    sports = list(sd["sport"].value_counts().index)  # every sport, no grouping
     colours = sport_colour_map(sports)
     n = len(people)
     fig, axes = plt.subplots(n, 1, figsize=(10, 1.9 * n + 0.9), sharex=True, sharey=True, squeeze=False)
@@ -1145,6 +1810,7 @@ def chart_people_weekly_panels(sd, people, col, unit, what, weeks) -> str:
         ax.grid(axis="y", color=GRID, linewidth=0.8)
         ax.set_axisbelow(True)
         ax.set_ylabel(unit, color=MUTED)
+        shade_injuries(ax, [i for i in REPORT_INJURIES if i["person"] == p])
         ax.text(0.005, 0.97, f"{p}  ·  {fmt_hours_long(bottom.sum()) if col == 'hours' else f'{bottom.sum():,.0f} km'}",
                 transform=ax.transAxes, va="top", fontsize=10, fontweight="bold", color=INK,
                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=2), zorder=5)
@@ -1152,10 +1818,12 @@ def chart_people_weekly_panels(sd, people, col, unit, what, weeks) -> str:
     handles = [plt.Rectangle((0, 0), 1, 1, color=colours[s]) for s in sports if (sd["sport"] == s).any()]
     labels = [s for s in sports if (sd["sport"] == s).any()]
     if len(labels) > 1:
+        ncol = min(7, len(labels))
         axes[0, 0].legend(handles, labels, frameon=False, fontsize=9, loc="lower left",
-                          bbox_to_anchor=(0, 1.0), ncol=min(8, len(labels)))
+                          bbox_to_anchor=(0, 1.0), ncol=ncol)
+    rows = -(-len(labels) // 7) if len(labels) > 1 else 0
     axes[0, 0].set_title(f"Weekly {what} - last {weeks} weeks (same scale for everyone)", loc="left",
-                         fontsize=12, color=INK, fontweight="bold", pad=24 if len(labels) > 1 else 8)
+                         fontsize=12, color=INK, fontweight="bold", pad=8 + 16 * rows)
     fig.tight_layout()
     return _png(fig)
 
@@ -1219,6 +1887,8 @@ def chart_people_fitness(df, people, colours, now, days=365) -> str:
 
 
 def build_compare_report(df: pd.DataFrame, people: list[str], args) -> str:
+    global REPORT_INJURIES
+    REPORT_INJURIES = injuries_for(people)
     now = df["date"].max()
     colours = person_colours(people)
     esc = htmlmod.escape
@@ -1281,11 +1951,15 @@ def build_compare_report(df: pd.DataFrame, people: list[str], args) -> str:
                           else chart_people_trend(sd, people, colours, "kmh", "Speed", "km/h"))
             charts.append(chart_people_trend(sd, people, colours, "m_per_beat",
                                              "Aerobic efficiency (metres per heartbeat)", "m/beat"))
+        charts.append(chart_zone_panels(sd, people, args.weeks))
         charts.append(chart_people_trend(sd, people, colours, "average_heartrate", "Average heart rate", "bpm"))
+        charts.append(chart_people_trend(sd, people, colours, "max_heartrate", "Max heart rate", "bpm"))
         if sport in VO2_SPORTS:
             charts.append(chart_people_trend(sd, people, colours, "vo2max", "VO2 max", "ml/kg/min"))
         out += [f"<img src='data:image/png;base64,{c}'>" for c in charts if c]
 
+    out.append(health_compare_html(load_health_people(people), people, colours))
+    out.append(injuries_html(REPORT_INJURIES, with_person=True))
     out.append("<p class='note'>Each person's data comes from their own Garmin Connect Personal API key "
                "or their own exported activities file.</p></body></html>")
     return "\n".join(out)
@@ -1300,6 +1974,19 @@ def cmd_compare(args) -> None:
     print(f"Report written to {out}")
     if args.open:
         webbrowser.open(out.as_uri())
+
+
+def cmd_sports(args) -> None:
+    """Every category in each athlete's data, as Garmin recorded it."""
+    people = list_people()
+    if args.person:
+        people = [p for p in people if p[0] == PERSON]
+    for s, disp, path in people:
+        df = to_frame(json.loads(path.read_text()))
+        print(f"\n=== {disp} ({len(df)} activities) ===")
+        for sport, n in df["sport"].value_counts().items():
+            hours = df.loc[df["sport"] == sport, "hours"].sum()
+            print(f"  {sport:<28}{n:>5}   {fmt_dur(hours):>8}")
 
 
 def cmd_people(_args) -> None:
@@ -1330,6 +2017,9 @@ def main(argv=None) -> None:
 
     def add_sync(sp):
         sp.add_argument("--full", action="store_true", help="re-download all history")
+        sp.add_argument("--no-health", action="store_true", help="skip sleep/HRV/steps/... health data")
+        sp.add_argument("--health-days", type=int, default=HEALTH_DAYS_DEFAULT,
+                        help=f"days of health data to keep up to date (default {HEALTH_DAYS_DEFAULT})")
 
     def add_report(sp):
         sp.add_argument("--sport", nargs="+", help="sport types to include, e.g. Run Ride")
@@ -1344,6 +2034,12 @@ def main(argv=None) -> None:
     add_sync(r)
     add_report(r)
     sub.add_parser("people", parents=[common], help="list everyone with downloaded data")
+    hp = sub.add_parser("health", parents=[common], help="download sleep, HRV, steps, pulse ox, VO2 max...")
+    hp.add_argument("--days", type=int, default=HEALTH_DAYS_DEFAULT, help="how many days back")
+    hp.add_argument("--full", action="store_true", help="download everything again")
+    hp.add_argument("--probe", action="store_true",
+                    help="fetch one request per data type and print the fields Garmin returns")
+    sub.add_parser("sports", parents=[common], help="list every sport (category) per athlete")
     c = sub.add_parser("compare", parents=[common], help="compare two or more people")
     c.add_argument("--people", nargs="+", help="who to compare (default: everyone with data)")
     c.add_argument("--sport", nargs="+", help="sport types to include, e.g. Run Ride")
@@ -1353,7 +2049,7 @@ def main(argv=None) -> None:
     c.add_argument("--open", action="store_true", help="open the report in your browser")
 
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in ("check", "sync", "report", "run", "people", "compare", "-h", "--help"):
+    if not argv or argv[0] not in ("check", "sync", "report", "run", "people", "compare", "sports", "health", "-h", "--help"):
         argv = ["run", *argv]  # no command given: sync + report
     args = p.parse_args(argv)
     global DEBUG
@@ -1367,8 +2063,8 @@ def main(argv=None) -> None:
               f"{api_key_var()}: {_mask(os.getenv(api_key_var()))}")
         print(f"[debug] API base URL: {base_url()}")
     fn = {"check": cmd_check, "sync": cmd_sync, "report": cmd_report, "run": cmd_run,
-          "people": cmd_people, "compare": cmd_compare}[args.cmd]
-    if args.cmd in ("check", "sync", "run", "report") and args.person is None:
+          "people": cmd_people, "compare": cmd_compare, "sports": cmd_sports, "health": cmd_health}[args.cmd]
+    if args.cmd in ("check", "sync", "run", "report", "health") and args.person is None:
         # No --person: do it for everyone - with a key (check/sync/run) or with data (report)
         people = keyed_people() if args.cmd != "report" else [s for s, _, _ in list_people()]
         if args.cmd == "run":

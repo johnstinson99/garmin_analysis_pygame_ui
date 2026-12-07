@@ -1,9 +1,12 @@
 # Secrets and personal data - never commit
 .env
 data/
+injuries.json
 
 # Generated output
 report.html
+report_*.html
+compare.html
 garmin_*.png
 
 # Python / IDE
